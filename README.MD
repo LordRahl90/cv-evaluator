@@ -346,6 +346,7 @@ make                  # clean + lint + test
 ```
 
 CI (`.github/workflows`) runs lint and tests on pushes to `main`, `staging`, `testing` and `develop`, and on pull requests to `main`, `develop` and `testing`.
+Each run of `ci.yaml`, `develop.yaml`, `web.yaml` and `image.yaml` posts one message to Slack `#builds` through the Ops Bot (secret `SLACK_OPS_BOT_TOKEN`, variable `SLACK_BUILDS_CHANNEL_ID`) and updates it with the result; without them the Slack jobs are skipped.
 
 ## HTTP API
 
