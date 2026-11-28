@@ -103,3 +103,149 @@ jobs:
 
       - name: Test
         run: make shuffle-test
+
+  # Slack: one message per run in #builds (Ops Bot, shown as "GitHub Actions"), posted here and
+  # updated in place by notify-end. Nothing waits on this job, and it never fails the run: it is
+  # skipped when the token or channel isn't available (fork PRs), and Slack errors are ignored.
+  # Setup: secret SLACK_OPS_BOT_TOKEN, variable SLACK_BUILDS_CHANNEL_ID.
+  notify-start:
+    name: Slack - tests started
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      ts: ${{ steps.post.outputs.ts }}
+      channel: ${{ steps.post.outputs.channel_id }}
+      header: ${{ steps.message.outputs.header }}
+      started_at: ${{ steps.message.outputs.started_at }}
+    steps:
+      - name: Build the message
+        id: message
+        continue-on-error: true
+        env:
+          SLACK_TOKEN: ${{ secrets.SLACK_OPS_BOT_TOKEN }}
+          CHANNEL: ${{ vars.SLACK_BUILDS_CHANNEL_ID }}
+          WORKFLOW: ${{ github.workflow }}
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$SLACK_TOKEN" ] || [ -z "$CHANNEL" ]; then
+            echo "Slack token or channel not available; skipping the notification."
+            exit 0
+          fi
+          # Slack mrkdwn needs &, < and > escaped in user text (titles, branch names).
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+          short_sha="${SHA:0:7}"
+          if [ "$EVENT" = "pull_request" ]; then
+            where="<$PR_URL|PR #$PR_NUMBER> ($(esc "$BRANCH"))"
+            title="$PR_TITLE"
+          else
+            where="$(esc "$BRANCH")"
+            title="${COMMIT_MESSAGE%%$'\n'*}"
+            [ -n "$title" ] || title="manual run"
+          fi
+          header="*${GITHUB_REPOSITORY#*/}* · $where · <$REPO_URL/commit/$SHA|\`$short_sha\`> · $(esc "$title") · by $(esc "$ACTOR")"
+          # This repo has several workflows, so the status names this one.
+          status="$WORKFLOW running"
+          jq -n --arg channel "$CHANNEL" --arg header "$header" --arg status "$status" --arg run "$RUN_URL" '{
+            channel: $channel,
+            username: "GitHub Actions",
+            icon_url: "https://github.com/github.png",
+            attachments: [{
+              color: "#dbab09",
+              fallback: ":hourglass_flowing_sand: \($header) · \($status)",
+              blocks: [{type: "section", text: {type: "mrkdwn",
+                text: ":hourglass_flowing_sand: \($header)\n\($status) · <\($run)|View run>"}}]
+            }]
+          }' > "$RUNNER_TEMP/slack.json"
+          {
+            echo "enabled=true"
+            echo "header=$header"
+            echo "started_at=$(date +%s)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post to Slack
+        id: post
+        if: steps.message.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: slackapi/slack-github-action@v4.1.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_OPS_BOT_TOKEN }}
+          payload-file-path: ${{ runner.temp }}/slack.json
+
+  # Updates the notify-start message with the result once every other job has finished, including
+  # when the run is cancelled.
+  notify-end:
+    name: Slack - tests result
+    needs: [notify-start, lint, test, test-with-race, test-with-multiple-and-shuffle]
+    if: always() && needs.notify-start.outputs.ts != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Build the message
+        id: message
+        continue-on-error: true
+        env:
+          CHANNEL: ${{ needs.notify-start.outputs.channel }}
+          TS: ${{ needs.notify-start.outputs.ts }}
+          HEADER: ${{ needs.notify-start.outputs.header }}
+          STARTED_AT: ${{ needs.notify-start.outputs.started_at }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          TEST_WITH_RACE: ${{ needs.test-with-race.result }}
+          TEST_WITH_MULTIPLE_AND_SHUFFLE: ${{ needs.test-with-multiple-and-shuffle.result }}
+        run: |
+          case " $LINT $TEST $TEST_WITH_RACE $TEST_WITH_MULTIPLE_AND_SHUFFLE " in
+            *" failure "*) icon=":x:"; outcome="failed"; color="#d00000" ;;
+            *" cancelled "*) icon=":white_circle:"; outcome="cancelled"; color="#9e9e9e" ;;
+            *) icon=":white_check_mark:"; outcome="passed"; color="#2eb886" ;;
+          esac
+          line() {
+            case "$2" in
+              success) echo ":white_check_mark: $1" ;;
+              failure) echo ":x: $1 (failed)" ;;
+              cancelled) echo ":white_circle: $1 (cancelled)" ;;
+              *) echo ":heavy_minus_sign: $1 (skipped)" ;;
+            esac
+          }
+          jobs="$(line "Linting" "$LINT")
+          $(line "Test" "$TEST")
+          $(line "Test with race" "$TEST_WITH_RACE")
+          $(line "Test with shuffle and multiple" "$TEST_WITH_MULTIPLE_AND_SHUFFLE")"
+          now=$(date +%s)
+          elapsed=$(( now - ${STARTED_AT:-$now} ))
+          duration="$((elapsed / 60))m $((elapsed % 60))s"
+          deploy_line=""
+          jq -n --arg channel "$CHANNEL" --arg ts "$TS" --arg header "$HEADER" --arg icon "$icon" \
+            --arg outcome "$outcome" --arg color "$color" --arg jobs "$jobs" --arg duration "$duration" \
+            --arg deploy "$deploy_line" --arg run "$RUN_URL" --arg workflow "$WORKFLOW" '{
+            channel: $channel,
+            ts: $ts,
+            attachments: [{
+              color: $color,
+              fallback: "\($icon) \($header) · \($workflow) \($outcome)",
+              blocks: [{type: "section", text: {type: "mrkdwn",
+                text: "\($icon) \($header)\n\($workflow) \($outcome) in \($duration) · <\($run)|View run>\n\($jobs)\($deploy)"}}]
+            }]
+          }' > "$RUNNER_TEMP/slack.json"
+
+      - name: Update the Slack message
+        if: steps.message.outcome == 'success'
+        continue-on-error: true
+        uses: slackapi/slack-github-action@v4.1.0
+        with:
+          method: chat.update
+          token: ${{ secrets.SLACK_OPS_BOT_TOKEN }}
+          payload-file-path: ${{ runner.temp }}/slack.json
